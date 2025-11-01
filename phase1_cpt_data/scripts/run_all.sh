@@ -41,9 +41,9 @@ echo "=================================="
 python data_generation/generate_knowledge_docs.py \
     --provider $API_PROVIDER \
     --output-dir output/knowledge_docs \
-    --num-platform 6000 \
-    --num-practice 5000 \
-    --num-case 4000
+    --num-platform 3000 \
+    --num-practice 3000 \
+    --num-case 2000
 
 echo ""
 echo "=================================="
@@ -52,9 +52,9 @@ echo "=================================="
 python data_generation/generate_industry_corpus.py \
     --provider $API_PROVIDER \
     --output-dir output/industry_corpus \
-    --num-report 5000 \
-    --num-theory 6000 \
-    --num-analysis 4000
+    --num-report 3000 \
+    --num-theory 3000 \
+    --num-analysis 2000
 
 echo ""
 echo "=================================="
@@ -63,8 +63,8 @@ echo "=================================="
 python data_generation/generate_synthetic_dialogs.py \
     --provider $API_PROVIDER \
     --output-dir output/synthetic_dialogs \
-    --num-standard 20000 \
-    --num-deep 10000
+    --num-standard 10000 \
+    --num-deep 5000
 
 echo ""
 echo "=================================="

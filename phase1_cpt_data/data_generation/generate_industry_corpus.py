@@ -19,6 +19,8 @@ import time
 from datetime import datetime
 import sys
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import threading
 
 # 添加项目根目录到路径
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -82,6 +84,9 @@ class IndustryCorpusGenerator:
 
         self.client = OpenAI(api_key=api_key, base_url=base_url)
 
+        # 添加线程锁,用于并发写入文件时的同步
+        self._write_lock = threading.Lock()
+
         logger.info(f"初始化生成器，使用 {api_provider} API (模型: {self.model})")
 
     def _count_existing_data(self, output_file: str) -> int:
@@ -102,15 +107,54 @@ class IndustryCorpusGenerator:
         return count
 
     def _write_single_doc(self, doc_data: Dict, output_file: str):
-        """增量写入单条文档数据"""
+        """增量写入单条文档数据(线程安全)"""
         try:
-            with open(output_file, 'a', encoding='utf-8') as f:
-                f.write(json.dumps(doc_data, ensure_ascii=False) + '\n')
+            with self._write_lock:
+                with open(output_file, 'a', encoding='utf-8') as f:
+                    f.write(json.dumps(doc_data, ensure_ascii=False) + '\n')
         except Exception as e:
             logger.error(f"写入数据失败: {e}")
             raise
 
-    def generate_industry_reports(self, num_docs=50, output_file=None, resume=True) -> List[Dict]:
+    def _generate_single_report(self, index: int, report_topics: List[str],
+                                dimensions: List[str], industries: List[str],
+                                prompt_template: str, output_file: str = None) -> Dict:
+        """生成单个行业报告(用于并发执行)"""
+        topic = random.choice(report_topics)
+        dimension = random.choice(dimensions)
+        industry = random.choice(industries)
+
+        prompt = prompt_template.format(
+            topic=topic,
+            dimension=dimension,
+            industry=industry
+        )
+
+        try:
+            content = self._call_api(prompt)
+
+            doc = {
+                "type": "industry_report",
+                "topic": topic,
+                "dimension": dimension,
+                "industry": industry,
+                "content": content,
+                "generated_at": datetime.now().isoformat()
+            }
+
+            # 增量写入到文件（如果提供了输出文件）
+            if output_file:
+                self._write_single_doc(doc, output_file)
+
+            logger.debug(f"生成行业报告 {index}: {topic}")
+            time.sleep(self.batch_delay)
+            return doc
+
+        except Exception as e:
+            logger.error(f"生成行业报告失败 ({index}): {e}")
+            return None
+
+    def generate_industry_reports(self, num_docs=50, output_file=None, resume=True, max_workers=5) -> List[Dict]:
         """
         生成电商行业报告内容
 
@@ -118,6 +162,7 @@ class IndustryCorpusGenerator:
             num_docs: 目标生成数量
             output_file: 输出文件路径（如果提供，会增量写入）
             resume: 是否从断点继续
+            max_workers: 并发线程数
         """
         logger.info(f"开始生成行业报告，目标数量：{num_docs}")
 
@@ -191,47 +236,79 @@ class IndustryCorpusGenerator:
         if output_file:
             os.makedirs(os.path.dirname(output_file), exist_ok=True)
 
-        for i in tqdm(range(actual_num), desc="生成行业报告", initial=existing_count, total=num_docs):
-            topic = random.choice(report_topics)
-            dimension = random.choice(dimensions)
-            industry = random.choice(industries)
+        # 使用线程池并发生成
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            # 提交所有任务
+            futures = []
+            for i in range(actual_num):
+                future = executor.submit(
+                    self._generate_single_report,
+                    existing_count + i + 1,
+                    report_topics,
+                    dimensions,
+                    industries,
+                    prompt_template,
+                    output_file
+                )
+                futures.append(future)
 
-            prompt = prompt_template.format(
-                topic=topic,
-                dimension=dimension,
-                industry=industry
-            )
-
-            try:
-                content = self._call_api(prompt)
-
-                doc = {
-                    "type": "industry_report",
-                    "topic": topic,
-                    "dimension": dimension,
-                    "industry": industry,
-                    "content": content,
-                    "generated_at": datetime.now().isoformat()
-                }
-
-                # 增量写入到文件（如果提供了输出文件）
-                if output_file:
-                    self._write_single_doc(doc, output_file)
-
-                docs.append(doc)
-                success_count += 1
-                logger.debug(f"生成行业报告 {existing_count + i + 1}/{num_docs}: {topic}")
-
-                time.sleep(self.batch_delay)
-
-            except Exception as e:
-                logger.error(f"生成行业报告失败 ({existing_count + i + 1}): {e}")
-                continue
+            # 使用tqdm显示进度
+            with tqdm(total=num_docs, desc="生成行业报告", initial=existing_count) as pbar:
+                for future in as_completed(futures):
+                    result = future.result()
+                    if result:
+                        docs.append(result)
+                        success_count += 1
+                    pbar.update(1)
 
         logger.info(f"行业报告生成完成，本次成功生成 {success_count} 篇，总计 {existing_count + success_count}/{num_docs} 篇")
         return docs
 
-    def generate_marketing_theory(self, num_docs=60, output_file=None, resume=True) -> List[Dict]:
+    def _generate_single_theory(self, index: int, theory_topics: List[str],
+                                scenarios: List[str], industries: List[str],
+                                merchant_scales: List[str], problem_types: List[str],
+                                prompt_template: str, output_file: str = None) -> Dict:
+        """生成单个营销理论文档(用于并发执行,支持多维度组合)"""
+        topic = random.choice(theory_topics)
+        scenario = random.choice(scenarios)
+        industry = random.choice(industries)
+        scale = random.choice(merchant_scales)
+        problem = random.choice(problem_types)
+
+        prompt = prompt_template.format(
+            topic=topic,
+            scenario=scenario,
+            industry=industry,
+            scale=scale,
+            problem=problem
+        )
+
+        try:
+            content = self._call_api(prompt)
+
+            doc = {
+                "type": "marketing_theory",
+                "topic": topic,
+                "scenario": scenario,
+                "industry": industry,
+                "merchant_scale": scale,
+                "problem_type": problem,
+                "content": content,
+                "generated_at": datetime.now().isoformat()
+            }
+
+            if output_file:
+                self._write_single_doc(doc, output_file)
+
+            logger.debug(f"生成营销理论 {index}: {topic} - {industry} - {problem}")
+            time.sleep(self.batch_delay)
+            return doc
+
+        except Exception as e:
+            logger.error(f"生成营销理论失败 ({index}): {e}")
+            return None
+
+    def generate_marketing_theory(self, num_docs=60, output_file=None, resume=True, max_workers=5) -> List[Dict]:
         """
         生成营销理论和方法论文档
 
@@ -239,6 +316,7 @@ class IndustryCorpusGenerator:
             num_docs: 目标生成数量
             output_file: 输出文件路径（如果提供，会增量写入）
             resume: 是否从断点继续
+            max_workers: 并发线程数
         """
         logger.info(f"开始生成营销理论文档，目标数量：{num_docs}")
 
@@ -254,7 +332,7 @@ class IndustryCorpusGenerator:
         # 实际需要生成的数量
         actual_num = num_docs - existing_count
 
-        # 营销理论主题
+        # 营销理论主题 (扩充到25个)
         theory_topics = [
             "4P营销理论在电商中的应用",
             "STP市场细分策略",
@@ -270,10 +348,20 @@ class IndustryCorpusGenerator:
             "数据驱动的营销决策",
             "A/B测试方法论",
             "ROI与营销效果评估",
-            "客户关系管理(CRM)"
+            "客户关系管理(CRM)",
+            "用户留存策略与实践",
+            "增长黑客方法论",
+            "竞争策略与市场定位",
+            "跨渠道营销整合",
+            "用户激励体系设计",
+            "口碑营销与裂变增长",
+            "场景化营销策略",
+            "情感营销与品牌故事",
+            "精益营销与快速迭代",
+            "营销自动化实践"
         ]
 
-        # 应用场景
+        # 应用场景 (扩充到15个)
         scenarios = [
             "新品上市",
             "大促活动",
@@ -281,29 +369,71 @@ class IndustryCorpusGenerator:
             "会员运营",
             "拉新获客",
             "复购提升",
-            "品牌建设"
+            "品牌建设",
+            "存量激活",
+            "流失召回",
+            "淡季营销",
+            "社群运营",
+            "私域转化",
+            "跨品类扩展",
+            "用户升级",
+            "危机应对"
+        ]
+
+        # 行业维度 (10个)
+        industries = ["服装", "3C数码", "食品", "美妆", "家居", "母婴", "运动", "图书", "珠宝", "宠物用品"]
+
+        # 商家规模 (3个)
+        merchant_scales = ["小型商家(月销<500)", "中型商家(月销500-5000)", "大型商家(月销>5000)"]
+
+        # 具体问题类型 (20个)
+        problem_types = [
+            "如何提高转化率",
+            "如何降低获客成本",
+            "如何提升客单价",
+            "如何优化广告投放",
+            "如何设计促销活动",
+            "如何做好用户分层",
+            "如何提升复购率",
+            "如何做数据分析",
+            "如何选品和定价",
+            "如何做内容营销",
+            "如何提升品牌力",
+            "如何应对竞争",
+            "如何提高ROI",
+            "如何做用户运营",
+            "如何提升留存率",
+            "如何做跨渠道营销",
+            "如何设计会员体系",
+            "如何做活动复盘",
+            "如何优化营销流程",
+            "如何做精准推荐"
         ]
 
         prompt_template = """你是营销理论专家。请编写一份关于营销理论在电商场景中应用的文档。
 
 **理论主题**：{topic}
 **应用场景**：{scenario}
+**目标行业**：{industry}
+**商家规模**：{scale}
+**核心问题**：{problem}
 
 **内容要求**：
 1. 完整的理论应用文档（1200-1800字）
 2. 必须包含：
    - 理论核心概念解释
-   - 在电商场景的应用方法
-   - 具体实施步骤
+   - 针对{industry}行业的应用方法
+   - {scale}的具体实施步骤
+   - 解决"{problem}"的关键路径
    - 关键指标与效果评估
-   - 实际案例说明
+   - 实际案例说明（数据脱敏）
    - 常见误区与注意事项
 3. 理论讲解要清晰易懂
 4. 实践方法要具体可操作
-5. 结合电商实际业务场景
+5. 结合{industry}行业和{scale}的实际情况
 
 **输出格式**：
-使用markdown格式，包含理论框架图示（文字描述）。
+使用markdown格式，包含理论框架图示（文字描述）和数据示例。
 
 **开始生成文档**：
 """
@@ -315,41 +445,79 @@ class IndustryCorpusGenerator:
         if output_file:
             os.makedirs(os.path.dirname(output_file), exist_ok=True)
 
-        for i in tqdm(range(actual_num), desc="生成营销理论文档", initial=existing_count, total=num_docs):
-            topic = random.choice(theory_topics)
-            scenario = random.choice(scenarios)
+        # 使用线程池并发生成
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = []
+            for i in range(actual_num):
+                future = executor.submit(
+                    self._generate_single_theory,
+                    existing_count + i + 1,
+                    theory_topics,
+                    scenarios,
+                    industries,
+                    merchant_scales,
+                    problem_types,
+                    prompt_template,
+                    output_file
+                )
+                futures.append(future)
 
-            prompt = prompt_template.format(topic=topic, scenario=scenario)
-
-            try:
-                content = self._call_api(prompt)
-
-                doc = {
-                    "type": "marketing_theory",
-                    "topic": topic,
-                    "scenario": scenario,
-                    "content": content,
-                    "generated_at": datetime.now().isoformat()
-                }
-
-                # 增量写入到文件（如果提供了输出文件）
-                if output_file:
-                    self._write_single_doc(doc, output_file)
-
-                docs.append(doc)
-                success_count += 1
-                logger.debug(f"生成营销理论 {existing_count + i + 1}/{num_docs}: {topic}")
-
-                time.sleep(self.batch_delay)
-
-            except Exception as e:
-                logger.error(f"生成营销理论失败 ({existing_count + i + 1}): {e}")
-                continue
+            with tqdm(total=num_docs, desc="生成营销理论文档", initial=existing_count) as pbar:
+                for future in as_completed(futures):
+                    result = future.result()
+                    if result:
+                        docs.append(result)
+                        success_count += 1
+                    pbar.update(1)
 
         logger.info(f"营销理论文档生成完成，本次成功生成 {success_count} 篇，总计 {existing_count + success_count}/{num_docs} 篇")
         return docs
 
-    def generate_data_analysis_methods(self, num_docs=40, output_file=None, resume=True) -> List[Dict]:
+    def _generate_single_analysis(self, index: int, analysis_topics: List[str],
+                                   methods: List[str], industries: List[str],
+                                   scenarios: List[str], time_granularities: List[str],
+                                   prompt_template: str, output_file: str = None) -> Dict:
+        """生成单个数据分析方法文档(用于并发执行,支持多维度组合)"""
+        topic = random.choice(analysis_topics)
+        method = random.choice(methods)
+        industry = random.choice(industries)
+        scenario = random.choice(scenarios)
+        time_granularity = random.choice(time_granularities)
+
+        prompt = prompt_template.format(
+            topic=topic,
+            method=method,
+            industry=industry,
+            scenario=scenario,
+            time_granularity=time_granularity
+        )
+
+        try:
+            content = self._call_api(prompt)
+
+            doc = {
+                "type": "data_analysis",
+                "topic": topic,
+                "method": method,
+                "industry": industry,
+                "scenario": scenario,
+                "time_granularity": time_granularity,
+                "content": content,
+                "generated_at": datetime.now().isoformat()
+            }
+
+            if output_file:
+                self._write_single_doc(doc, output_file)
+
+            logger.debug(f"生成数据分析文档 {index}: {topic} - {industry} - {scenario}")
+            time.sleep(self.batch_delay)
+            return doc
+
+        except Exception as e:
+            logger.error(f"生成数据分析文档失败 ({index}): {e}")
+            return None
+
+    def generate_data_analysis_methods(self, num_docs=40, output_file=None, resume=True, max_workers=5) -> List[Dict]:
         """
         生成数据分析方法文档
 
@@ -357,6 +525,7 @@ class IndustryCorpusGenerator:
             num_docs: 目标生成数量
             output_file: 输出文件路径（如果提供，会增量写入）
             resume: 是否从断点继续
+            max_workers: 并发线程数
         """
         logger.info(f"开始生成数据分析方法文档，目标数量：{num_docs}")
 
@@ -372,7 +541,7 @@ class IndustryCorpusGenerator:
         # 实际需要生成的数量
         actual_num = num_docs - existing_count
 
-        # 分析方法主题
+        # 分析方法主题 (扩充到20个)
         analysis_topics = [
             "用户行为数据分析方法",
             "销售数据趋势分析",
@@ -388,32 +557,63 @@ class IndustryCorpusGenerator:
             "GMV增长拆解分析",
             "转化漏斗分析",
             "RFM模型应用",
-            "同期群分析(Cohort Analysis)"
+            "同期群分析(Cohort Analysis)",
+            "流量来源分析",
+            "商品评价分析",
+            "竞品数据对标分析",
+            "用户路径分析",
+            "营销投放效果分析"
         ]
 
-        # 分析工具/方法
+        # 分析工具/方法 (扩充到8个)
         methods = [
             "SQL数据查询",
             "Excel数据透视",
             "Python数据分析",
             "可视化报表",
-            "统计检验方法"
+            "统计检验方法",
+            "机器学习建模",
+            "BI工具分析",
+            "实时数据监控"
         ]
+
+        # 行业维度 (10个)
+        industries = ["服装", "3C数码", "食品", "美妆", "家居", "母婴", "运动", "图书", "珠宝", "宠物用品"]
+
+        # 分析场景 (扩充到10个)
+        scenarios = [
+            "日常运营监控",
+            "大促活动期间",
+            "异常情况诊断",
+            "效果预警提醒",
+            "策略优化决策",
+            "用户运营分析",
+            "商品运营分析",
+            "渠道投放分析",
+            "会员体系分析",
+            "竞争对标分析"
+        ]
+
+        # 时间粒度 (4个)
+        time_granularities = ["实时", "日度", "周度", "月度"]
 
         prompt_template = """你是电商数据分析专家。请编写一份数据分析方法指南文档。
 
 **分析主题**：{topic}
 **主要方法**：{method}
+**目标行业**：{industry}
+**分析场景**：{scenario}
+**时间粒度**：{time_granularity}
 
 **内容要求**：
 1. 完整的分析方法文档（1500-2000字）
 2. 必须包含：
    - 分析目标与价值
-   - 所需数据指标
-   - 分析步骤与方法
-   - 数据处理技巧
-   - 结果解读方法
-   - 实际应用案例（包含示例数据）
+   - 针对{industry}行业的所需数据指标
+   - {scenario}的分析步骤与方法
+   - 使用{method}的数据处理技巧
+   - {time_granularity}分析的结果解读方法
+   - 实际应用案例（包含{industry}行业示例数据）
    - 常见问题与解决方案
 3. 提供具体的计算公式
 4. 包含示例数据和分析结果
@@ -432,36 +632,30 @@ class IndustryCorpusGenerator:
         if output_file:
             os.makedirs(os.path.dirname(output_file), exist_ok=True)
 
-        for i in tqdm(range(actual_num), desc="生成数据分析方法文档", initial=existing_count, total=num_docs):
-            topic = random.choice(analysis_topics)
-            method = random.choice(methods)
+        # 使用线程池并发生成
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = []
+            for i in range(actual_num):
+                future = executor.submit(
+                    self._generate_single_analysis,
+                    existing_count + i + 1,
+                    analysis_topics,
+                    methods,
+                    industries,
+                    scenarios,
+                    time_granularities,
+                    prompt_template,
+                    output_file
+                )
+                futures.append(future)
 
-            prompt = prompt_template.format(topic=topic, method=method)
-
-            try:
-                content = self._call_api(prompt)
-
-                doc = {
-                    "type": "data_analysis",
-                    "topic": topic,
-                    "method": method,
-                    "content": content,
-                    "generated_at": datetime.now().isoformat()
-                }
-
-                # 增量写入到文件（如果提供了输出文件）
-                if output_file:
-                    self._write_single_doc(doc, output_file)
-
-                docs.append(doc)
-                success_count += 1
-                logger.debug(f"生成数据分析文档 {existing_count + i + 1}/{num_docs}: {topic}")
-
-                time.sleep(self.batch_delay)
-
-            except Exception as e:
-                logger.error(f"生成数据分析文档失败 ({existing_count + i + 1}): {e}")
-                continue
+            with tqdm(total=num_docs, desc="生成数据分析方法文档", initial=existing_count) as pbar:
+                for future in as_completed(futures):
+                    result = future.result()
+                    if result:
+                        docs.append(result)
+                        success_count += 1
+                    pbar.update(1)
 
         logger.info(f"数据分析方法文档生成完成，本次成功生成 {success_count} 篇，总计 {existing_count + success_count}/{num_docs} 篇")
         return docs
@@ -533,10 +727,11 @@ def main():
     parser.add_argument("--api-key", type=str, help="DashScope API密钥")
     parser.add_argument("--base-url", type=str, help="API基础URL")
     parser.add_argument("--output-dir", type=str, default="./output/industry_corpus")
-    parser.add_argument("--num-report", type=int, default=50, help="行业报告数量")
-    parser.add_argument("--num-theory", type=int, default=60, help="营销理论数量")
-    parser.add_argument("--num-analysis", type=int, default=40, help="数据分析文档数量")
+    parser.add_argument("--num-report", type=int, default=3000, help="行业报告数量")
+    parser.add_argument("--num-theory", type=int, default=3000, help="营销理论数量")
+    parser.add_argument("--num-analysis", type=int, default=2000, help="数据分析文档数量")
     parser.add_argument("--no-resume", action="store_true", help="不使用断点续传，从头开始生成")
+    parser.add_argument("--max-workers", type=int, default=5, help="并发线程数(默认5)")
 
     args = parser.parse_args()
 
@@ -561,7 +756,8 @@ def main():
         generator.generate_industry_reports(
             num_docs=args.num_report,
             output_file=report_output_file,
-            resume=resume
+            resume=resume,
+            max_workers=args.max_workers
         )
 
     if args.num_theory > 0:
@@ -569,7 +765,8 @@ def main():
         generator.generate_marketing_theory(
             num_docs=args.num_theory,
             output_file=theory_output_file,
-            resume=resume
+            resume=resume,
+            max_workers=args.max_workers
         )
 
     if args.num_analysis > 0:
@@ -577,7 +774,8 @@ def main():
         generator.generate_data_analysis_methods(
             num_docs=args.num_analysis,
             output_file=analysis_output_file,
-            resume=resume
+            resume=resume,
+            max_workers=args.max_workers
         )
 
     # 统计最终结果

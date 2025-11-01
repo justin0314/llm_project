@@ -18,6 +18,8 @@ from datetime import datetime
 import sys
 from pathlib import Path
 import glob
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import threading
 
 # 添加项目根目录到路径
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -81,6 +83,9 @@ class SyntheticDialogGenerator:
 
         self.client = OpenAI(api_key=api_key, base_url=base_url)
 
+        # 添加线程锁,用于并发写入文件时的同步
+        self._write_lock = threading.Lock()
+
         logger.info(f"初始化生成器，使用 {api_provider} API (模型: {self.model})")
 
     def _count_existing_data(self, output_file: str) -> int:
@@ -101,15 +106,82 @@ class SyntheticDialogGenerator:
         return count
 
     def _write_single_dialog(self, dialog_data: Dict, output_file: str):
-        """增量写入单条对话数据"""
+        """增量写入单条对话数据(线程安全)"""
         try:
-            with open(output_file, 'a', encoding='utf-8') as f:
-                f.write(json.dumps(dialog_data, ensure_ascii=False) + '\n')
+            with self._write_lock:
+                with open(output_file, 'a', encoding='utf-8') as f:
+                    f.write(json.dumps(dialog_data, ensure_ascii=False) + '\n')
         except Exception as e:
             logger.error(f"写入数据失败: {e}")
             raise
 
-    def generate_dialogs(self, num_dialogs=200, output_file=None, resume=True) -> List[Dict]:
+    def _generate_single_dialog(self, index: int, industries: List[str], scales: List[Dict],
+                                goals: List[str], activity_types: List[str],
+                                complexity_levels: List[Dict], scenarios: List[str],
+                                avg_price_ranges: Dict, prompt_template: str,
+                                output_file: str = None) -> Dict:
+        """生成单个对话(用于并发执行)"""
+        industry = random.choice(industries)
+        scale = random.choice(scales)
+        goal = random.choice(goals)
+        activity_type = random.choice(activity_types)
+        complexity = random.choice(complexity_levels)
+        scenario = random.choice(scenarios)
+
+        monthly_sales = random.randint(*scale["monthly_sales_range"])
+        staff = random.randint(*scale["staff_range"])
+        avg_price = random.randint(*avg_price_ranges.get(industry, (50, 500)))
+
+        extra_turns = ""
+        if complexity["turns"] >= 2:
+            extra_turns = "   - 第2轮：商家追问细节 + 专家深入解答\n"
+        if complexity["turns"] >= 3:
+            extra_turns += "   - 第3轮：商家询问风险/执行问题 + 专家补充建议\n"
+
+        prompt = prompt_template.format(
+            industry=industry,
+            scale_name=scale["name"],
+            monthly_sales=monthly_sales,
+            staff=staff,
+            avg_price=avg_price,
+            scenario=scenario,
+            goal=goal,
+            activity_type=activity_type,
+            complexity=complexity["level"],
+            turns=complexity["turns"],
+            detail_level=complexity["detail"],
+            extra_turns=extra_turns
+        )
+
+        try:
+            response_text = self._call_api(prompt)
+
+            # 处理markdown代码块
+            if "```json" in response_text:
+                response_text = response_text.split("```json")[1].split("```")[0].strip()
+            elif "```" in response_text:
+                response_text = response_text.split("```")[1].split("```")[0].strip()
+
+            dialog_data = json.loads(response_text)
+            dialog_data["complexity"] = complexity["level"]
+            dialog_data["generated_at"] = datetime.now().isoformat()
+
+            if output_file:
+                self._write_single_dialog(dialog_data, output_file)
+
+            logger.debug(f"生成对话 {index}: {scenario} - {industry}")
+            time.sleep(self.batch_delay)
+            return dialog_data
+
+        except json.JSONDecodeError as e:
+            logger.error(f"JSON解析失败 ({index}): {e}")
+            logger.debug(f"原始响应: {response_text[:200]}...")
+            return None
+        except Exception as e:
+            logger.error(f"生成对话失败 ({index}): {e}")
+            return None
+
+    def generate_dialogs(self, num_dialogs=200, output_file=None, resume=True, max_workers=5) -> List[Dict]:
         """
         生成商家咨询对话
 
@@ -117,6 +189,7 @@ class SyntheticDialogGenerator:
             num_dialogs: 目标生成数量
             output_file: 输出文件路径（如果提供，会增量写入）
             resume: 是否从断点继续（检查output_file中已有的数据量）
+            max_workers: 并发线程数
         """
         logger.info(f"开始生成对话数据，目标数量：{num_dialogs}")
 
@@ -215,6 +288,20 @@ class SyntheticDialogGenerator:
 **开始生成对话**：
 """
 
+        # 根据行业设定客单价
+        avg_price_ranges = {
+            "服装": (100, 500),
+            "3C数码": (500, 3000),
+            "食品": (30, 200),
+            "美妆": (80, 500),
+            "家居": (100, 1000),
+            "母婴": (50, 300),
+            "运动": (200, 800),
+            "图书": (30, 150),
+            "珠宝": (500, 5000),
+            "宠物用品": (50, 300)
+        }
+
         dialogs = []
         success_count = 0
 
@@ -222,94 +309,91 @@ class SyntheticDialogGenerator:
         if output_file:
             os.makedirs(os.path.dirname(output_file), exist_ok=True)
 
-        for i in tqdm(range(actual_num), desc="生成对话数据", initial=existing_count, total=num_dialogs):
-            # 随机选择参数
-            industry = random.choice(industries)
-            scale = random.choice(scales)
-            goal = random.choice(goals)
-            activity_type = random.choice(activity_types)
-            complexity = random.choice(complexity_levels)
-            scenario = random.choice(scenarios)
+        # 使用线程池并发生成
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = []
+            for i in range(actual_num):
+                future = executor.submit(
+                    self._generate_single_dialog,
+                    existing_count + i + 1,
+                    industries,
+                    scales,
+                    goals,
+                    activity_types,
+                    complexity_levels,
+                    scenarios,
+                    avg_price_ranges,
+                    prompt_template,
+                    output_file
+                )
+                futures.append(future)
 
-            # 生成合理的数据
-            monthly_sales = random.randint(*scale["monthly_sales_range"])
-            staff = random.randint(*scale["staff_range"])
-
-            # 根据行业设定客单价
-            avg_price_ranges = {
-                "服装": (100, 500),
-                "3C数码": (500, 3000),
-                "食品": (30, 200),
-                "美妆": (80, 500),
-                "家居": (100, 1000),
-                "母婴": (50, 300),
-                "运动": (200, 800),
-                "图书": (30, 150),
-                "珠宝": (500, 5000),
-                "宠物用品": (50, 300)
-            }
-            avg_price = random.randint(*avg_price_ranges.get(industry, (50, 500)))
-
-            # 构建额外轮次说明
-            extra_turns = ""
-            if complexity["turns"] >= 2:
-                extra_turns = "   - 第2轮：商家追问细节 + 专家深入解答\n"
-            if complexity["turns"] >= 3:
-                extra_turns += "   - 第3轮：商家询问风险/执行问题 + 专家补充建议\n"
-
-            prompt = prompt_template.format(
-                industry=industry,
-                scale_name=scale["name"],
-                monthly_sales=monthly_sales,
-                staff=staff,
-                avg_price=avg_price,
-                scenario=scenario,
-                goal=goal,
-                activity_type=activity_type,
-                complexity=complexity["level"],
-                turns=complexity["turns"],
-                detail_level=complexity["detail"],
-                extra_turns=extra_turns
-            )
-
-            try:
-                response_text = self._call_api(prompt)
-
-                # 尝试解析JSON
-                # 处理markdown代码块
-                if "```json" in response_text:
-                    response_text = response_text.split("```json")[1].split("```")[0].strip()
-                elif "```" in response_text:
-                    response_text = response_text.split("```")[1].split("```")[0].strip()
-
-                dialog_data = json.loads(response_text)
-
-                # 添加元信息
-                dialog_data["complexity"] = complexity["level"]
-                dialog_data["generated_at"] = datetime.now().isoformat()
-
-                # 增量写入到文件（如果提供了输出文件）
-                if output_file:
-                    self._write_single_dialog(dialog_data, output_file)
-
-                dialogs.append(dialog_data)
-                success_count += 1
-                logger.debug(f"生成对话 {existing_count + i + 1}/{num_dialogs}: {scenario} - {industry}")
-
-                time.sleep(self.batch_delay)
-
-            except json.JSONDecodeError as e:
-                logger.error(f"JSON解析失败 ({existing_count + i + 1}): {e}")
-                logger.debug(f"原始响应: {response_text[:200]}...")
-                continue
-            except Exception as e:
-                logger.error(f"生成对话失败 ({existing_count + i + 1}): {e}")
-                continue
+            with tqdm(total=num_dialogs, desc="生成对话数据", initial=existing_count) as pbar:
+                for future in as_completed(futures):
+                    result = future.result()
+                    if result:
+                        dialogs.append(result)
+                        success_count += 1
+                    pbar.update(1)
 
         logger.info(f"对话生成完成，本次成功生成 {success_count} 组，总计 {existing_count + success_count}/{num_dialogs} 组")
         return dialogs
 
-    def generate_multi_turn_dialogs(self, num_dialogs=100, output_file=None, resume=True) -> List[Dict]:
+    def _generate_single_deep_dialog(self, index: int, deep_scenarios: List[str],
+                                     industries: List[str], problems: List[str],
+                                     scales: List[str], prompt_template: str,
+                                     output_file: str = None) -> Dict:
+        """生成单个深度对话(用于并发执行)"""
+        scenario = random.choice(deep_scenarios)
+        industry = random.choice(industries)
+        scale = random.choice(scales)
+        problem = random.choice(problems)
+
+        # 根据规模设定销量
+        if scale == "小型":
+            monthly_sales = random.randint(100, 500)
+            avg_price = random.randint(50, 300)
+        elif scale == "中型":
+            monthly_sales = random.randint(500, 3000)
+            avg_price = random.randint(100, 500)
+        else:  # 大型
+            monthly_sales = random.randint(3000, 10000)
+            avg_price = random.randint(150, 800)
+
+        prompt = prompt_template.format(
+            scenario=scenario,
+            industry=industry,
+            scale=scale,
+            monthly_sales=monthly_sales,
+            avg_price=avg_price,
+            problem=problem
+        )
+
+        try:
+            response_text = self._call_api(prompt, max_tokens=3000)
+
+            # 解析JSON
+            if "```json" in response_text:
+                response_text = response_text.split("```json")[1].split("```")[0].strip()
+            elif "```" in response_text:
+                response_text = response_text.split("```")[1].split("```")[0].strip()
+
+            dialog_data = json.loads(response_text)
+            dialog_data["type"] = "deep_consultation"
+            dialog_data["generated_at"] = datetime.now().isoformat()
+
+            if output_file:
+                self._write_single_dialog(dialog_data, output_file)
+
+            logger.debug(f"生成深度对话 {index}: {scenario}")
+            time.sleep(self.batch_delay)
+            return dialog_data
+
+        except Exception as e:
+            logger.error(f"生成深度对话失败 ({index}): {e}")
+            return None
+
+    def generate_multi_turn_dialogs(self, num_dialogs=100, output_file=None, resume=True, max_workers=5) -> List[Dict]:
         """
         专门生成多轮深度对话
 
@@ -317,6 +401,7 @@ class SyntheticDialogGenerator:
             num_dialogs: 目标生成数量
             output_file: 输出文件路径（如果提供，会增量写入）
             resume: 是否从断点继续（检查output_file中已有的数据量）
+            max_workers: 并发线程数
         """
         logger.info(f"开始生成多轮深度对话，目标数量：{num_dialogs}")
 
@@ -411,58 +496,29 @@ class SyntheticDialogGenerator:
         if output_file:
             os.makedirs(os.path.dirname(output_file), exist_ok=True)
 
-        for i in tqdm(range(actual_num), desc="生成多轮深度对话", initial=existing_count, total=num_dialogs):
-            scenario = random.choice(deep_scenarios)
-            industry = random.choice(industries)
-            scale = random.choice(scales)
-            problem = random.choice(problems)
+        # 使用线程池并发生成
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = []
+            for i in range(actual_num):
+                future = executor.submit(
+                    self._generate_single_deep_dialog,
+                    existing_count + i + 1,
+                    deep_scenarios,
+                    industries,
+                    problems,
+                    scales,
+                    prompt_template,
+                    output_file
+                )
+                futures.append(future)
 
-            # 根据规模设定销量
-            if scale == "小型":
-                monthly_sales = random.randint(100, 500)
-                avg_price = random.randint(50, 300)
-            elif scale == "中型":
-                monthly_sales = random.randint(500, 3000)
-                avg_price = random.randint(100, 500)
-            else:  # 大型
-                monthly_sales = random.randint(3000, 10000)
-                avg_price = random.randint(150, 800)
-
-            prompt = prompt_template.format(
-                scenario=scenario,
-                industry=industry,
-                scale=scale,
-                monthly_sales=monthly_sales,
-                avg_price=avg_price,
-                problem=problem
-            )
-
-            try:
-                response_text = self._call_api(prompt, max_tokens=3000)
-
-                # 解析JSON
-                if "```json" in response_text:
-                    response_text = response_text.split("```json")[1].split("```")[0].strip()
-                elif "```" in response_text:
-                    response_text = response_text.split("```")[1].split("```")[0].strip()
-
-                dialog_data = json.loads(response_text)
-                dialog_data["type"] = "deep_consultation"
-                dialog_data["generated_at"] = datetime.now().isoformat()
-
-                # 增量写入到文件（如果提供了输出文件）
-                if output_file:
-                    self._write_single_dialog(dialog_data, output_file)
-
-                dialogs.append(dialog_data)
-                success_count += 1
-                logger.debug(f"生成深度对话 {existing_count + i + 1}/{num_dialogs}: {scenario}")
-
-                time.sleep(self.batch_delay)
-
-            except Exception as e:
-                logger.error(f"生成深度对话失败 ({existing_count + i + 1}): {e}")
-                continue
+            with tqdm(total=num_dialogs, desc="生成多轮深度对话", initial=existing_count) as pbar:
+                for future in as_completed(futures):
+                    result = future.result()
+                    if result:
+                        dialogs.append(result)
+                        success_count += 1
+                    pbar.update(1)
 
         logger.info(f"深度对话生成完成，本次成功生成 {success_count} 组，总计 {existing_count + success_count}/{num_dialogs} 组")
         return dialogs
@@ -529,9 +585,10 @@ def main():
     parser.add_argument("--api-key", type=str, help="DashScope API密钥")
     parser.add_argument("--base-url", type=str, help="API基础URL")
     parser.add_argument("--output-dir", type=str, default="./output/synthetic_dialogs")
-    parser.add_argument("--num-standard", type=int, default=200, help="标准对话数量")
-    parser.add_argument("--num-deep", type=int, default=100, help="深度对话数量")
+    parser.add_argument("--num-standard", type=int, default=10000, help="标准对话数量")
+    parser.add_argument("--num-deep", type=int, default=5000, help="深度对话数量")
     parser.add_argument("--no-resume", action="store_true", help="不使用断点续传，从头开始生成")
+    parser.add_argument("--max-workers", type=int, default=5, help="并发线程数(默认5)")
 
     args = parser.parse_args()
 
@@ -555,7 +612,8 @@ def main():
         generator.generate_dialogs(
             num_dialogs=args.num_standard,
             output_file=standard_output_file,
-            resume=resume
+            resume=resume,
+            max_workers=args.max_workers
         )
 
     # 生成深度对话
@@ -564,7 +622,8 @@ def main():
         generator.generate_multi_turn_dialogs(
             num_dialogs=args.num_deep,
             output_file=deep_output_file,
-            resume=resume
+            resume=resume,
+            max_workers=args.max_workers
         )
 
     # 统计最终结果

@@ -15,7 +15,10 @@
       "Bash(env)",
       "Bash(export DASHSCOPE_API_KEY='sk-828a6f8897714ab99d51d5bb2ac688fb')",
       "Bash(python3:*)",
-      "Bash(pip3 install:*)"
+      "Bash(pip3 install:*)",
+      "Bash(cat:*)",
+      "Bash(timeout 30 python3:*)",
+      "Bash(conda run:*)"
     ],
     "deny": [],
     "ask": []
