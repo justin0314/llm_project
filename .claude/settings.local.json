@@ -1,0 +1,23 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(chmod:*)",
+      "Bash(tree:*)",
+      "Bash(find:*)",
+      "Bash(python scripts/update_api_config.py:*)",
+      "Bash(python:*)",
+      "Bash(conda create:*)",
+      "Bash(source ~/.bash_profile)",
+      "Bash(source ~/.bashrc)",
+      "Bash(conda activate:*)",
+      "Bash(bash:*)",
+      "Bash(echo:*)",
+      "Bash(env)",
+      "Bash(export DASHSCOPE_API_KEY='sk-828a6f8897714ab99d51d5bb2ac688fb')",
+      "Bash(python3:*)",
+      "Bash(pip3 install:*)"
+    ],
+    "deny": [],
+    "ask": []
+  }
+}

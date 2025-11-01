@@ -1,0 +1,88 @@
+# 第一阶段 CPT 数据生成配置文件
+
+# 总体目标
+total_target_tokens: 75000000  # 75M tokens (50M-100M 中间值)
+
+# 数据分布比例
+data_distribution:
+  knowledge_docs: 0.30      # 电商营销知识文档 30%
+  industry_corpus: 0.40     # 行业知识语料 40%
+  synthetic_dialogs: 0.30   # 合成领域对话 30%
+
+# 计算各部分目标 tokens
+target_tokens:
+  knowledge_docs: 22500000    # 22.5M tokens
+  industry_corpus: 30000000   # 30M tokens
+  synthetic_dialogs: 22500000 # 22.5M tokens
+
+# API 配置
+api:
+  # Qwen3-30B-A3B (默认推荐，性价比高)
+  qwen3_30b_a3b:
+    model: "qwen3-30b-a3b"  # Qwen3-30B 高性价比模型
+    api_key: "${DASHSCOPE_API_KEY}"  # 从环境变量读取
+    base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    temperature: 0.8
+    max_tokens: 2000
+
+  # Qwen3-Max (旗舰模型，最高质量)
+  qwen3_max:
+    model: "qwen3-max"  # Qwen3-Max 万亿参数模型
+    api_key: "${DASHSCOPE_API_KEY}"
+    base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    temperature: 0.8
+    max_tokens: 2000
+
+# 数据生成参数
+generation:
+  # 批次大小
+  batch_size: 10
+  # 并发数
+  max_workers: 5
+  # 重试次数
+  max_retries: 3
+  # 每批次之间的延迟(秒)
+  batch_delay: 1
+
+# 质量控制
+quality_control:
+  # 最小文本长度(字符)
+  min_length: 100
+  # 最大文本长度(字符)
+  max_length: 10000
+  # 人工抽检比例
+  manual_review_ratio: 0.10
+  # 自动过滤关键词(低质量内容)
+  filter_keywords:
+    - "我是AI"
+    - "作为语言模型"
+    - "我不能"
+    - "抱歉"
+  # 必需关键词(确保相关性)
+  required_keywords_any:
+    - "营销"
+    - "活动"
+    - "促销"
+    - "电商"
+    - "商家"
+    - "用户"
+    - "销量"
+    - "ROI"
+
+# 数据处理
+processing:
+  # 去重相似度阈值
+  dedup_threshold: 0.85
+  # 分词器
+  tokenizer: "Qwen/Qwen2.5-7B"
+  # 最大序列长度
+  max_seq_length: 2048
+
+# 输出配置
+output:
+  # 输出格式
+  format: "jsonl"  # jsonl, parquet
+  # 保存路径
+  base_dir: "./output"
+  # 是否压缩
+  compress: true
